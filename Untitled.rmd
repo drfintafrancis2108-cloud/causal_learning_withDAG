@@ -1,0 +1,172 @@
+---
+title: "causal_learning_dag"
+author: "Finta_Francis_R_project"
+date: "2026-03-14"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  fig.width = 6,  
+  echo = TRUE,
+  eval = FALSE)
+```
+
+In this code , we are trying to indulge into dagitty , we are creating a cheat sheet for dag and looking to paths from exposure to outcomes in Dagitty.
+
+```{r, chunk 1}
+## We are for the stuy purpose, trying to create a dag for the exposure(smoking) to outcome(mortality).
+## we have measured the airpollution(may bePM values from satellite), which has an effect on mortality, then lung cancer which is an intermeidate in this study(as smoking - lung cancer - mortality), age and sex are measured, SES(based on the information available, classifies into low, middle, and upper), prior smoking history(as of now we consider we have measured it)
+library(dagitty)
+g <- dagitty("dag {
+smoking[exposure]
+mortality[outcome]
+smoking -> mortality
+prior_smoking -> smoking
+prior_smoking -> lung_cancer
+prior_smoking -> mortality
+smoking -> lung_cancer
+lung_cancer -> mortality
+SES -> smoking
+SES -> prior_smoking
+SES -> mortality
+age -> smoking
+age -> mortality
+age -> lung_cancer
+sex -> smoking 
+sex -> mortality
+}")
+
+plot(dagitty::graphLayout(g))
+```
+Now we want to know what is the least adjustment set needed for this DAG, for the exposure(smoking) and outcome(mortality)
+
+
+```{r, chunk 2 }
+adjustmentSets(g,exposure = "smoking", outcome = "mortality", type = "minimal", effect = "total")
+```
+As of now, we are not considering the case of unknown confounders, we will get into that in the second half of this learning.
+```{r, chunk3}
+print(impliedConditionalIndependencies(g))
+```
+Now we know that we have to adjust for these variables,now we will look into the loop for all the nodes 
+```{r, chunk 4}
+for ( n in names(g)) {
+  for (m in setdiff(dagitty::descendants(g,n), n )){
+    a <- adjustmentSets(g,n,m)
+    if(length(a) >0){
+      cat("The total effect of ", n," on ", m,
+          " is identifiable controlling for:\n", sep = "")
+      print(a)
+    }
+    
+  }
+  
+}
+```
+Now we got the variables which we need to control for:
+Now we know how many open backdoor paths are there.
+
+```{r, chunk 5}
+openpath <- paths(g, from = "smoking", to = "mortality")
+sum(openpath$open)
+```
+Now we can simulate this and see the effects , total, partial and biased effects.
+
+```{r, simulation}
+set.seed(1233)
+N <- 10000
+
+# Exposure
+smoking <- rbinom(N, 1, 0.3)   # 30% smokers
+
+# Outcome
+mortality <- rbinom(N, 1, 0.1) # 10% mortality
+
+# Confounders
+age <- rnorm(N, mean = 50, sd = 10)
+sex <- rbinom(N, 1, 0.5)       # 0=female, 1=male
+lung_cancer <- rbinom(N, 1, 0.05)  # 5% have lung cancer
+SES <- sample(c("low","middle","high"), N, replace=TRUE)
+prior_smoking <- rbinom(N, 1, 0.65)   # 65% smokers , and some have quit now, so current smoking is 30%
+
+print(impliedConditionalIndependencies(g))
+path_check <- paths(g,from = "smoking", to = "mortality")
+path_check$open
+
+adjustmentSets(g, exposure = "smoking", outcome = "mortality", effect = "total")
+```
+Mow we will run regressions for different sets to see the issues associated with the open backdoor paths.
+```{r,running regressions}
+# Biased effect: no adjustment
+model_biased <- glm(mortality ~ smoking,
+                    family = binomial(link = "logit"))
+summary(model_biased)
+exp(model_biased$coefficients)
+
+## the coefficient was 1.00, which shows that smoking is neither protective nor dangerous, or we can say it is slightlydangerous
+```
+```{r, running for direct and total effect}
+# Direct effect: adjust for confounders + mediator
+model_direct <- glm(mortality ~ smoking + age + sex + SES + prior_smoking + lung_cancer,
+                    family = binomial(link = "logit"))
+summary(model_direct)
+exp(model_direct$coefficients)
+
+# Total effect: adjust only for confounders, not mediators
+model_total <- glm(mortality ~ smoking + age + sex + SES + prior_smoking,
+                   family = binomial(link = "logit"))
+summary(model_total)
+exp(model_total$coefficients)
+```
+Now from the three models, the odds of smoking were 1.0078, 1.008, 1.008 for model_biased, model_direct,model_tatl.So now we are planning to run a IPW model to see if there is varying confounding, or some strong confounding which is not identified by the model.
+So inorder to do that we will run a propensity score model for teh exposure given confunders.
+
+```{r, propensityscore model}
+ps_model <- glm(smoking~age + sex + SES + prior_smoking,
+                   family = binomial)
+p_hat <- predict(ps_model,type = "response")
+print(ps_model)
+## now we will assign weights
+weight = ifelse(smoking == 1, 1/p_hat, 1/(1 - p_hat))
+
+ipw_model <- glm(mortality ~ smoking,
+                 family = binomial,
+                 weights = weight)
+summary(ipw_model)
+exp(coef(ipw_model)["smoking"])
+```
+```{r, further understanding}
+## for path coefficients that are identifiable by regression:
+
+for( n in names(g1) ){
+    for( m in children(g1,n) ){
+        a <- adjustmentSets( g1, n, m, effect="direct" )
+        if( length(a) > 0 ){
+            cat("The coefficient on ",n,"->",m,
+                " is identifiable controlling for:\n",sep="")
+            print( a, prefix=" * " )
+        }
+    }
+}
+
+## for path coefficents identifiable by IV
+
+for( n in names(g1) ){
+    for( m in children(g1,n) ){
+       iv <- instrumentalVariables( g1, n, m )
+        if( length(a) > 0 ){
+            cat("The coefficient on ",n,"->",m,
+                " is identifiable controlling for:\n",sep="")
+            print( a, prefix=" * " )
+        }
+    }
+}
+
+
+## for randomizing a varibale :
+
+smoking_new <- sample(c(1,0), N, replace = TRUE)
+## this will create a new version of smoking independent of confounding to mimic the randomization, then we can also run a new y(or outcome = mortality_new)
+```
